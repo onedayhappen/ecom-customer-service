@@ -49,6 +49,9 @@ def test_all_dimensions_accept_rubrics_and_semantically_different_paths():
     assert [c["dimension"] for c in calls] == list(DIMENSIONS)
     assert all(d["rubric_score"] == 1 and d["checks"] == [] for d in result["dimensions"].values())
     assert all("expected" not in c and "rubrics" in c for c in calls)
+    assert all(row['_citation_index']==i for call in calls
+               for rows in call['observations'].values() for i,row in enumerate(rows))
+    assert all('_citation_index' not in row for rows in cap.observations.values() for row in rows)
 
 
 def test_factual_failure_cannot_be_overridden_by_judge_pass():

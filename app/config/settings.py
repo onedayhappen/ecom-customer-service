@@ -1,4 +1,5 @@
 # 文件说明：集中定义环境变量、配置默认值及类型校验，供各进程读取。
+from typing import Literal
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings
 
@@ -62,6 +63,8 @@ class Settings(BaseSettings):
     task_worker_enabled: bool = True
     # Optional bounded look-ahead; association remains ordered per session.
     query_rewrite_prefetch: bool = True
+    # Persisted per claimed association job; switch new jobs without reinterpreting old ones.
+    association_mode: Literal['separate', 'combined'] = 'separate'
     reply_composition_enabled: bool = True
     task_operations_enabled: bool = True
     task_external_progress_enabled: bool = True

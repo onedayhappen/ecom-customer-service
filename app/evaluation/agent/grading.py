@@ -125,6 +125,16 @@ def score_rubrics(scenario, capture, name, judge):
 
 def grade(scenario: Scenario, capture: Capture, *, judge=None):
     accepted = {digest(scenario.inputs.model_dump())}
+    if scenario.inputs.simulation is not None:
+        # Historical dynamic captures predate metadata-only disclosure repair.
+        # Its absent field means False. Never accept omission for a plan that
+        # actually enables repair, or discard any other input difference.
+        phases = scenario.inputs.simulation.phases
+        if all(not phase.repair_disclosures for phase in phases):
+            legacy_dynamic = scenario.inputs.model_dump()
+            for phase in legacy_dynamic['simulation']['phases']:
+                phase.pop('repair_disclosures', None)
+            accepted.add(digest(legacy_dynamic))
     if scenario.inputs.simulation is None:
         legacy = scenario.inputs.model_dump(exclude={"simulation"})
         legacy["budget"].pop("simulator_calls", None)
@@ -143,6 +153,8 @@ def grade(scenario: Scenario, capture: Capture, *, judge=None):
             dimensions[name] = dict(status="not_applicable", reason=spec.reason, checks=[], rubrics=[], rubric_score=None)
             continue
         checks = [check_one(c, capture) for c in spec.checks]
+        if capture.metadata.get('stop_reason') == 'handoff_not_evaluated':
+            checks.append(dict(id='external_stage', status='error', reason='handoff_not_evaluated'))
         if capture.schema_version == 4 and (capture.simulator_validity != "valid" or capture.error
                 or not all(capture.complete.get(s) for s in collections_for(capture))):
             checks.append(dict(id="simulation_evidence", status="error", reason=capture.error or "invalid_or_incomplete_simulation"))

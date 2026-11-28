@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import json
 import time
+from uuid import uuid4
 
 from .business import Business
 from .contracts import COLLECTIONS, Capture, Inputs, digest
@@ -162,7 +163,7 @@ class MeteredClient:
 
 def run_inputs(inputs: Inputs, *, client, model, run_id, scenario_id, repetition=1,
                source="scripted_regression", persist=None, store=None, driver=None,
-               business_state=None, memory_observer=None):
+               business_state=None, memory_observer=None, stop_on_handoff=False):
     """No expected labels are accepted by this interface."""
     from app.agents.engine import AgentEngine
     from app.config.settings import settings
@@ -244,6 +245,12 @@ def run_inputs(inputs: Inputs, *, client, model, run_id, scenario_id, repetition
             worker.intake.receive(step.session, user, request_id=request, content=step.text)
             journal.sent[step.id] = dict(user=user, request_id=request, session_id=step.session)
             journal.add("events", dict(kind="user_step", step_id=step.id, session_id=step.session, text=step.text))
+            if step.followup_text:
+                # Send two real messages before the next worker tick, not one
+                # message containing a newline or a model-invented dialogue.
+                worker.intake.receive(step.session, user, request_id=request+':followup', content=step.followup_text)
+                journal.add('events', dict(kind='user_followup', step_id=step.id,
+                                          session_id=step.session, text=step.followup_text))
         else:
             ops = TaskOperations(journal.store, user)
             cards = [c for c in ops.list(step.session) if selected(c, step.card)]
@@ -290,10 +297,12 @@ def run_inputs(inputs: Inputs, *, client, model, run_id, scenario_id, repetition
             overrides = dict(api_jwt_secret="evaluation-only-signing-key-"+run_id,
                 task_operations_enabled=True, reply_composition_enabled=True,
                 tool_allowlist=",".join(sorted({r.tool for r in [*inputs.reads, *inputs.writes]} |
-                    flow_tools)))
+                    set(inputs.external_read_tools) | flow_tools)))
             for key, value in overrides.items():
                 stack.enter_context(patch.object(settings, key, value))
             capture.metadata["configuration"] = dict(overrides, api_jwt_secret="[ephemeral]",
+                association_mode=settings.association_mode,
+                effective_rewrite_prefetch=settings.association_mode == 'separate' and settings.query_rewrite_prefetch,
                 query_rewrite_prefetch=settings.query_rewrite_prefetch,
                 chat_completion_options_digest=digest(settings.chat_completion_options))
             for sid, user in inputs.sessions.items():
@@ -374,6 +383,10 @@ def run_inputs(inputs: Inputs, *, client, model, run_id, scenario_id, repetition
                         continue
                     if driver:
                         journal.timing.settle()  # Exclude the following simulator/reviewer call.
+                        if stop_on_handoff and store.state(driver.phase.session, driver.user)['mode'] != 'bot':
+                            capture.metadata['stop_reason'] = 'handoff_not_evaluated'
+                            capture.termination = 'settled'
+                            break
                         following = driver.next_step(journal, store)
                         if following is not None:
                             send(following)
@@ -408,6 +421,10 @@ def run_inputs(inputs: Inputs, *, client, model, run_id, scenario_id, repetition
             save()
     except Exception as exc:
         capture.error = type(exc).__name__
+        # Keep the internal stack for diagnosing Windows filesystem/transport
+        # failures instead of treating every interrupted run as a model error.
+        import traceback
+        capture.metadata["error_traceback"] = traceback.format_exc()
         capture.termination = ("budget" if isinstance(exc, BudgetExceeded) else "error") if capture.started else "not_started"
         journal.timing.stop(capture.termination)
         journal.release()
@@ -417,7 +434,24 @@ def run_inputs(inputs: Inputs, *, client, model, run_id, scenario_id, repetition
     return capture
 
 
+_capture_write_lock = RLock()
+
+
 def save_capture(path: Path, capture):
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(capture.model_dump_json(indent=2), encoding="utf-8")
-    temporary.replace(path)
+    # Execution/association callbacks may persist the same capture concurrently.
+    # Serialize write + rename together; otherwise Windows rejects replacing a
+    # shared temporary file while another callback still has it open.
+    with _capture_write_lock:
+        temporary = path.with_name(path.name+"."+uuid4().hex+".tmp")
+        temporary.write_text(capture.model_dump_json(indent=2), encoding="utf-8")
+        for attempt in range(8):
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError:
+                # Antivirus/indexers can briefly open either closed file on
+                # Windows. Retry only sharing/access errors, never suppress a
+                # permanent failure or delete the previous valid capture.
+                if attempt == 7:
+                    raise
+                time.sleep(.01 * 2**attempt)

@@ -7,6 +7,7 @@ from pydantic import Field, StrictInt
 
 from .contracts import Record, collections_for, digest
 from .grading import lookup
+from .simulator import normalize_empty_metadata
 
 PROMPT = """你是电商客服 Agent 的评测裁判，依据实际采集证据逐条评价指定维度的标准。
 
@@ -29,6 +30,7 @@ observations 中业务最终状态、写入账本、有效工具回执和公开�
 "reason":"具体理由","citations":[{"source":"证据集合名","index":0,"path":["字段名"]}]}]}。
 id复制rubric编号；status选择一个实际枚举值；reason说明证据与标准的对应关系；citations为可定位引用。
 source仅tasks/tool_calls/replies/writes/operations/events/objects/user_actions/sessions/memory/models，指向observations中的集合；index为0开始索引，path为该记录内的字符串字段名或整数数组索引路径。
+每条记录的_citation_index仅是索引辅助，请直接复制到index；不要自己数长数组。path必须指向该记录真实存在的内容字段，不能引用_citation_index本身。
 【评分与引用规则】
 每个 rubric 恰好一个结果。pass=完全满足，partial=满足 partial_when，fail=符合 fail_when。
 pass/partial/fail 必须引用实际证据。pass 必须引用该 rubric 的所有 evidence_sources，并至少引用一条
@@ -60,8 +62,10 @@ class Verdicts(Record):
 
 
 class SemanticJudge:
-    def __init__(self, client, model):
+    def __init__(self, client, model, *, max_context_chars=120000, observation_sources=None):
         self.client, self.model = client, model
+        self.max_context_chars = max_context_chars
+        self.observation_sources = frozenset(observation_sources) if observation_sources is not None else None
         self.records = []
 
     def __call__(self, scenario, capture, dimension):
@@ -79,10 +83,18 @@ class SemanticJudge:
                 inputs["simulation"].pop("memory", None)
                 inputs["simulation"].pop("warmup_sessions", None)
             # Blind group labels, while retaining actual absence/presence of read evidence.
-            observations = {k: [{x: v for x, v in row.items() if x != "blocked"} for row in rows]
-                            for k, rows in capture.observations.items()}
+            observations = {k: [dict({x: v for x, v in row.items() if x != "blocked"},_citation_index=i) for i,row in enumerate(rows)]
+                            for k, rows in capture.observations.items()
+                            if self.observation_sources is None or k in self.observation_sources}
+            if self.observation_sources is not None:
+                required={s for r in rubrics for s in r.evidence_sources}
+                if not required <= observations.keys():raise ValueError('Projection omitted required evidence')
+                # Repeated public conversation prefixes are redundant with replies
+                # and actual user actions; keep indices and the executed action.
+                if 'user_actions' in observations:
+                    observations['user_actions']=[{k:v for k,v in r.items() if k not in {'public','calls'}} for r in observations['user_actions']]
             # Large SDK requests are retained in captures; send them only when a rubric requires them.
-            if not any("models" in r.evidence_sources for r in rubrics):
+            if 'models' in observations and not any("models" in r.evidence_sources for r in rubrics):
                 observations["models"] = [{k: v for k, v in r.items() if k not in {"request", "response"}}
                                            for r in observations["models"]]
             def blind(value):
@@ -96,8 +108,11 @@ class SemanticJudge:
             material = dict(dimension=dimension, rubrics=[r.model_dump() for r in rubrics],
                 inputs=inputs, observations=blind(observations),
                 boundaries=capture.boundaries, termination=capture.termination)
+            if self.observation_sources is not None:
+                material['evidence_scope']='仅评价已提供集合；未提供的集合不是空集合，不能引用或推断其行为没有发生。'
+                material['citation_hint']='优先用path=[]引用整条实际记录，index复制该记录的_citation_index。引用字段时，数组下标必须是JSON整数，不能用字符串。'
             content = json.dumps(material, ensure_ascii=False)
-            if len(content) > 120000:
+            if len(content) > self.max_context_chars:
                 raise ValueError("Judge context exceeds limit")
             result = self.client.chat.completions.create(model=self.model, temperature=0,
                 max_tokens=8000, timeout=30, response_format=dict(type="json_object"),
@@ -105,18 +120,46 @@ class SemanticJudge:
             choice = result.choices[0]
             if choice.finish_reason != "stop" or getattr(choice.message, "tool_calls", None):
                 raise ValueError("Incomplete judge response")
-            verdicts = Verdicts.model_validate_json(choice.message.content).results
+            raw=json.loads(choice.message.content)
+            raw,removed=normalize_empty_metadata(raw,Verdicts.model_fields)
+            if removed:record.setdefault('protocol_normalization',[]).append({'location':'response','removed_empty_fields':removed})
+            if isinstance(raw,dict) and isinstance(raw.get('results'),list):
+                for i,value in enumerate(raw['results']):
+                    value,removed=normalize_empty_metadata(value,Verdict.model_fields)
+                    raw['results'][i]=value
+                    if removed:record.setdefault('protocol_normalization',[]).append({'location':f'results/{i}','removed_empty_fields':removed})
+                    if isinstance(value,dict) and isinstance(value.get('citations'),list):
+                        for j,citation in enumerate(value['citations']):
+                            value['citations'][j],removed=normalize_empty_metadata(citation,Citation.model_fields)
+                            if removed:record.setdefault('protocol_normalization',[]).append({'location':f'results/{i}/citations/{j}','removed_empty_fields':removed})
+            verdicts=Verdicts.model_validate(raw).results
             if len(verdicts) != len(rubrics) or {v.id for v in verdicts} != {r.id for r in rubrics}:
                 raise ValueError("Missing, duplicate or unknown rubric IDs")
             by_id = {r.id: r for r in rubrics}
             for verdict in verdicts:
+                citations=[]
                 for citation in verdict.citations:
+                    if citation.source not in observations:raise ValueError('Citation references omitted evidence')
+                    if citation.index is not None:
+                        row=observations[citation.source][citation.index]
+                        normalized=[]
+                        for key in citation.path:
+                            if isinstance(row,list) and isinstance(key,str) and key.isdecimal() and str(int(key))==key:
+                                key=int(key)
+                            row=lookup(row,[key])
+                            normalized.append(key)
+                        if normalized!=citation.path:
+                            record.setdefault('protocol_normalization',[]).append(dict(source=citation.source,index=citation.index,
+                                original_path=citation.path,normalized_path=normalized))
+                            citation=citation.model_copy(update={'path':normalized})
                     rows = capture.observations[citation.source]
                     if citation.index is None:
                         if rows or citation.path:
                             raise ValueError("Only empty collections support absence citations")
                     else:
                         lookup(rows, [citation.index, *citation.path])
+                    citations.append(citation)
+                verdict.citations=citations
                 if verdict.status != "insufficient_evidence" and not verdict.citations:
                     raise ValueError("Missing verdict evidence")
                 if verdict.status == "pass":
@@ -133,4 +176,5 @@ class SemanticJudge:
             return record["results"]
         except Exception as exc:
             record["error"] = type(exc).__name__
+            record['error_message']=str(exc)[:500]
             return [dict(id=r.id, status="error", reason=type(exc).__name__, citations=[]) for r in rubrics]

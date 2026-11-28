@@ -10,11 +10,12 @@ from .memory import MemoryObserver, clone_store, memory_environment, snapshot_di
 from .runtime import BudgetExceeded, run_inputs
 from .sandbox import isolated_store
 from .simulator import Calls, UserSimulator
+from app.config.settings import settings
 
 
 def run_simulation(inputs, *, client, user_client, model, user_model, run_id, scenario_id,
                    reviewer_model=None, memory_model=None, repetition=1,
-                   source="scripted_regression", persist=None):
+                   source="scripted_regression", persist=None, driver_factory=None):
     """Only execution inputs enter this process; expected/rubric never enters simulation."""
     if inputs.simulation is None:
         raise ValueError("Dynamic inputs required")
@@ -35,6 +36,7 @@ def run_simulation(inputs, *, client, user_client, model, user_model, run_id, sc
                 item = Capture(schema_version=4, run_id=run_id+":"+branch, scenario_id=scenario_id,
                     input_digest=digest(inputs.model_dump()), repetition=repetition, source=source, branch=branch,
                     simulator_validity="error", metadata=dict(model=model, user_model=user_model,
+                        association_mode=settings.association_mode,
                         **({"warmup": warmup.model_dump()} if warmup else {})))
             else:
                 item = item.model_copy(deep=True)
@@ -59,6 +61,7 @@ def run_simulation(inputs, *, client, user_client, model, user_model, run_id, sc
             simulator_validity="valid", observations={s: [] for s in DYNAMIC_COLLECTIONS},
             complete={s: False for s in DYNAMIC_COLLECTIONS},
             metadata=dict(model=model, user_model=user_model, reviewer_model=reviewer_model or user_model,
+                          association_mode=settings.association_mode,
                           memory_model=memory_model or model, retrieval="lexical_only", usage={}))
         cap.metadata["latency"] = dict(schema_version=1, scope="service_entry_observed", requests=[])
         completed, model_count, tool_count, rounds = [], used.get("models", 0), used.get("tools", 0), used.get("rounds", 0)
@@ -95,7 +98,7 @@ def run_simulation(inputs, *, client, user_client, model, user_model, run_id, sc
                     phase_inputs = inputs.model_copy(deep=True)
                     phase_inputs.budget = inputs.budget.model_copy(update=remaining)
                     phase_inputs.seeds = inputs.seeds if not warmup and index == 0 else []
-                    driver = UserSimulator(phase, inputs.sessions[phase.session], simulation_calls, reviewer_model)
+                    driver = (driver_factory or UserSimulator)(phase, inputs.sessions[phase.session], simulation_calls, reviewer_model)
                     observer.phase_id = phase.id
                     def collect(partial):
                         # Preserve running worker evidence if supervisor kills a hung API.
@@ -105,7 +108,8 @@ def run_simulation(inputs, *, client, user_client, model, user_model, run_id, sc
                         publish()
                     item = run_inputs(phase_inputs, client=client, model=model, run_id=cap.run_id+":"+phase.id,
                         scenario_id=scenario_id, repetition=repetition, source=source, store=store, driver=driver,
-                        business_state=business, memory_observer=observer, persist=collect)
+                        business_state=business, memory_observer=observer, persist=collect,
+                        stop_on_handoff=plan.stop_on_handoff)
                     cap.metadata.pop("inflight", None)
                     cap.metadata["latency"]["requests"].extend(
                         dict(row, phase_id=phase.id) for row in item.metadata.get("latency", {}).get("requests", []))
@@ -137,6 +141,17 @@ def run_simulation(inputs, *, client, user_client, model, user_model, run_id, sc
                     rounds += driver.turns
                     completed.append(item)
                     cap.termination, cap.error = item.termination, item.error
+                    # A later phase can fail before its first message while an
+                    # earlier session already ran. The whole trajectory did
+                    # start; retain the phase's not_started state in sessions.
+                    if cap.started and cap.termination == "not_started":
+                        cap.termination = "error"
+                    if item.metadata.get('stop_reason') == 'handoff_not_evaluated':
+                        cap.metadata['stop_reason'] = 'handoff_not_evaluated'
+                        # Keep the complete pre-handoff evidence; this is an
+                        # excluded external stage, never a task-success label.
+                        cap.complete = dict(item.complete, user_actions=driver.validity == 'valid', sessions=True, memory=True)
+                        break
                     if item.termination != "settled" or driver.validity != "valid":
                         cap.metadata["error_category"] = ("budget" if item.error == "BudgetExceeded" or item.termination == "budget"
                             else "simulator" if driver.validity != "valid" else "agent_runtime")
