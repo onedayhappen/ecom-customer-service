@@ -47,7 +47,9 @@ def snapshot(coordinator, tx, control, pieces, received):
             record = coordinator.runs.repo._record(coordinator.runs.repo._row(tx, tid))
             matters.append(dict(task_id=tid, goal=record.goal, status=record.status,
                                 order_id=record.details.get("order_id"),
+                                quantity=record.details.get('quantity'),
                                 execution_state=piece.get("execution_state"),
+                                execution_reason=piece.get('execution_reason'),
                                 claims=[] if fixed else piece.get("claims", []),
                                 receipts=[] if fixed else piece.get("receipts", []),
                                 evidence_ids=piece.get("evidence_ids", []),

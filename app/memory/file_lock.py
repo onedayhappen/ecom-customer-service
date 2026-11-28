@@ -18,12 +18,24 @@ class ProcessFileLock:
 
     def acquire(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = self.path.open("a+b")
-        # Lock the byte range directly, including an empty file. Writing an
-        # initialization byte before locking races with another Windows owner:
-        # that owner's byte-range lock can reject the write/flush itself.
         deadline = time.monotonic() + self.timeout
         while True:
+            # The open belongs inside the retry loop. On Windows two processes
+            # racing to create the same lock file make one of them fail the open
+            # outright — with errno EACCES but no Win32 code at all — and it
+            # clears within milliseconds. Opening once outside the loop, as this
+            # did, turned that transient refusal into a PermissionError at the
+            # caller while the file lock existed precisely to absorb it.
+            try:
+                handle = self.path.open("a+b")
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+                continue
+            # Lock the byte range directly, including an empty file. Writing an
+            # initialization byte before locking races with another Windows owner:
+            # that owner's byte-range lock can reject the write/flush itself.
             try:
                 handle.seek(0)
                 if os.name == "nt":
@@ -37,8 +49,11 @@ class ProcessFileLock:
                 self._handle = handle
                 return
             except (OSError, BlockingIOError):
+                # A fresh handle per attempt, so the failed one must be closed
+                # here; reusing it would keep a stale byte position for the
+                # next lock call.
+                handle.close()
                 if time.monotonic() >= deadline:
-                    handle.close()
                     raise TimeoutError(f"获取文件锁超时: {self.path}")
                 time.sleep(0.02)
 

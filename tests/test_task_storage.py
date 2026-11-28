@@ -12,6 +12,7 @@ import pytest
 
 from app.support.store import SCHEMA, SCHEMA_VERSION, SupportError, SupportStore
 from app.tasks.repository import TaskRepository, VersionConflict
+from tests._spawn import update_details
 
 
 DSN = "postgresql://test_runner:isolated_test_only@127.0.0.1:25432/ecom_concurrency_test"
@@ -315,20 +316,9 @@ def test_migration_failure_rolls_back_and_can_be_retried(empty_store, monkeypatc
     assert TaskRepository(empty_store, "alice").get("old").version == 7
 
 
-def process_update(args):
-    dsn, task_id, version, index = args
-    repo = TaskRepository(SupportStore(dsn), "alice")
-    try:
-        repo.update(task_id, "s2", expected_version=version, change_id=f"process-{index}",
-                    source=SOURCE, patch={"details": {"quantity": index + 1}})
-        return True
-    except VersionConflict:
-        return False
-
-
 def test_concurrent_processes_use_database_versions(store):
     record = create(store)
     with ProcessPoolExecutor(3, mp_context=get_context("spawn")) as workers:
-        results = list(workers.map(process_update, [(store.dsn, record.task_id, 1, i) for i in range(3)]))
+        results = list(workers.map(update_details, [(store.dsn, record.task_id, 1, i) for i in range(3)]))
     assert results.count(True) == 1
     assert TaskRepository(store, "alice").get(record.task_id).version == 2

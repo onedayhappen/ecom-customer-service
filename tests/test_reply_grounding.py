@@ -119,6 +119,19 @@ def test_product_prices_and_payment_receipts_remain_usable():
     assert checked(text, payments) == (text, [])
 
 
+def test_distinctive_short_order_names_keep_each_payment_with_its_order():
+    a=order('ORD-A','paid','88')
+    b=order('ORD-B','paid','99')
+    a['result']['data']['purchase_summary']=[{'name':'HLA海澜之家简约动物印花短袖T恤'}]
+    b['result']['data']['purchase_summary']=[{'name':'HLA海澜之家基础款短袖T恤'}]
+    text='88元对应海澜之家动物印花白色短袖T恤，99元对应海澜之家基础款白色短袖T恤。'
+    assert checked(text,a,b)==(text,[])
+    assert 'amount' in checked(text.replace('88元','99元',1),a,b)[1]
+    # Same product in different purchases cannot be resolved by a short name.
+    b['result']['data']['purchase_summary']=deepcopy(a['result']['data']['purchase_summary'])
+    assert 'amount' in checked('动物印花款实付88元。',a,b)[1]
+
+
 def test_estimated_date_does_not_authorize_a_guarantee_or_another_date():
     logistics = receipt('get_logistics', {'items': [{'order_id': 'ORD-A', 'platform_code': 'shop',
         'status': 'in_transit', 'estimated_delivery': '2026-10-28'}]})

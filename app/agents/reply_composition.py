@@ -105,18 +105,10 @@ def compose_natural(client, model, context):
     from app.prompts.natural_reply import NATURAL_REPLY_PROMPT
     from app.tasks.natural_reply import VerifiedReply, fingerprint, validate_draft
     from app.tasks.reply_grounding import check_reply, evidence_index
-    data = deepcopy(context)
+    from app.tasks.reply_input import natural_reply_input
+    data = natural_reply_input(context)
     if data.get("current_messages_incomplete"):
         raise ContextBudgetExceeded(reason="reply_current_messages")
-    for matter in data["matters"]:
-        receipt_ids = {r["event_id"] for r in matter.get("receipts", [])}
-        for claim in matter.get("claims", []):
-            if claim["evidence_id"] in receipt_ids:
-                # Business prose templates are not model input either. The
-                # model reads original facts plus their verified bindings.
-                claim.pop("text", None)
-                claim.pop("selection_hint", None)
-
     def request(prompt, material):
         params = {**settings.chat_completion_options, "model": model, "temperature": 0,
                   "max_tokens": 1200, "timeout": None,
@@ -145,7 +137,7 @@ def compose_natural(client, model, context):
     for matter in context["matters"]:
         ids = {c["evidence_id"] for c in matter.get("claims", []) if c["claim_id"] in selected}
         receipts = [r for r in matter.get("receipts", []) if r["event_id"] in ids]
-        indexes.append(evidence_index(receipts, {"order_id": matter.get("order_id")}))
+        indexes.append(evidence_index(receipts, {"order_id": matter.get("order_id"),'quantity':matter.get('quantity')}))
     _, issues = check_reply(draft["reply"], indexes)
     if issues:
         raise ValueError("unsupported_natural_reply:" + ",".join(issues))

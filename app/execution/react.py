@@ -190,6 +190,7 @@ class ReactExecutor:
         steps: list[ToolStep] = []
         any_replayed = False
         result_messages: dict[tuple[str, str], str] = {}
+        empty_ready_feedback=False
 
         def make_result(reply: str, **kwargs: Any) -> ExecutionResult:
             """终点出口：Evidence Pack 校验后构造 ExecutionResult。"""
@@ -229,6 +230,16 @@ class ReactExecutor:
                 if self.structured_handoff and (assistant_msg.content or '').lstrip().startswith('{'):
                     from app.execution.handoff import ExecutionHandoff
                     handoff = ExecutionHandoff.model_validate_json(assistant_msg.content)
+                    if (handoff.status=='ready' and tools and not historical_evidence
+                            and not business_evidence(steps)):
+                        if empty_ready_feedback:
+                            raise ValueError('ready_without_evidence')
+                        empty_ready_feedback=True
+                        working.extend([dict(role='assistant',content=assistant_msg.content),dict(role='system',content=(
+                            '交接无效：当前没有任何业务查询回执。不能仅凭用户描述交接ready。'
+                            '按当前目标调用已提供的只读工具核实；确实缺少定位信息时交接needs_input，'
+                            '明确一个必要缺项。不要编造查询结果。此纠错仍计入现有执行预算。'))])
+                        continue
                     return make_result('', handoff=handoff.model_dump())
                 # Compatibility for existing integrations returning plain text.
                 # It remains an internal draft, never a persisted question.

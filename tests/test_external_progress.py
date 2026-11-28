@@ -10,6 +10,7 @@ from app.support.store import SupportStore
 from app.tasks.external_evidence import after_sale_observation, ExternalEvidenceError, finished, submission_only
 from app.tasks.external_progress import ExternalProgress
 from app.tasks.repository import TaskRepository
+from tests._spawn import claim_external_read
 from tests.test_task_candidates import store
 from tests.test_task_storage import empty_store, message
 from tests.test_task_operations import flags, ready, confirm
@@ -264,11 +265,6 @@ def test_schema_upgrade_failure_preserves_old_wait_and_retries(store, monkeypatc
     assert ExternalProgress(upgraded, business=Business()).tick() == ['updated']
 
 
-def claim_in_process(args):
-    dsn, tid = args
-    return ExternalProgress(SupportStore(dsn)).claim(tid, 'alice') is not None
-
-
 def test_multiple_processes_reserve_only_one_external_read(store):
     if not store.postgres:
         pytest.skip('PostgreSQL process concurrency check')
@@ -277,7 +273,7 @@ def test_multiple_processes_reserve_only_one_external_read(store):
     initial, _ = wait(store)
     ExternalProgress(store).discover(4)
     with ProcessPoolExecutor(2, mp_context=get_context('spawn')) as pool:
-        results = list(pool.map(claim_in_process, [(store.dsn, initial.task_id)] * 2))
+        results = list(pool.map(claim_external_read, [(store.dsn, initial.task_id)] * 2))
     assert sum(results) == 1
 
 

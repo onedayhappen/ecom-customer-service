@@ -175,6 +175,18 @@ def build_claims(record, receipts):
     for receipt in receipts[:30]:
         result, tool = receipt["result"], receipt["tool"]
         if result.get("success") is not True:
+            from app.tools.catalog import BY_NAME
+            spec=BY_NAME.get(tool)
+            if result.get('success') is False and spec is not None and spec.effect=='read':
+                # A failed read proves failure of this attempt, never an order
+                # state, price, eligibility or catalogue-wide absence.
+                args=receipt.get('arguments') or {}
+                claim=dict(task_id=record.task_id,evidence_id=receipt['event_id'],
+                    subject_ref=receipt['event_id'],scope_ref=receipt['event_id'],query_scope=args,
+                    kind='read_failure',text='本次读取未取得可用结果；不能据此断言业务状态、对象不存在或办理成功。',
+                    selection_hint='本次读取未成功，业务结果仍未知。',quality=_quality(result))
+                claim['claim_id']=sha256(json.dumps(claim,ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:24]
+                claims.append(claim)
             continue
         if tool == 'recall_user_memory':
             claims.extend(_memory_claims(record, receipt))

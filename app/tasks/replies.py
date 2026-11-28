@@ -49,9 +49,9 @@ class ReplyCoordinator:
                 AND e.kind='task_tool_result'""", (self.user, "task-tool:" + eid))
             evidence = json.loads(row["payload"]) if row else {}
             age = 1800 if for_clarification and evidence.get('tool') in {'find_orders', 'get_order', 'get_order_items'} else 60
-            if not self._valid_receipt(tx, record, evidence, max_age=age):
+            if not self._valid_receipt(tx, record, evidence, max_age=age,allow_read_failure=not for_clarification):
                 continue
-            if evidence.get('tool') in {'search_knowledge','search_policies'}:
+            if evidence.get('tool') in {'search_knowledge','search_policies'} and evidence['result'].get('success') is True:
                 if eid not in policy_checks:
                     return None
                 if not policy_checks[eid]:
@@ -61,12 +61,16 @@ class ReplyCoordinator:
             receipts.append(evidence)
         return receipts
 
-    def _valid_receipt(self, tx, record, evidence, *, max_age=60):
+    def _valid_receipt(self, tx, record, evidence, *, max_age=60,allow_read_failure=False):
         from app.media.context import dependency_stamp
+        from app.tools.catalog import BY_NAME
+        spec=BY_NAME.get(evidence.get('tool')) if isinstance(evidence.get('tool'),str) else None
+        failed_read=(allow_read_failure and spec is not None and spec.effect=='read' and isinstance(evidence.get('result'),dict)
+                     and evidence.get('result',{}).get('success') is False)
         return (evidence.get('task_id') == record.task_id and evidence.get('object') == object_key(record)
             and evidence.get('provenance', {}).get('media', []) == dependency_stamp(tx, self.user, [record.task_id])
             and not evidence.get('late')
-            and isinstance(evidence.get('result'), dict) and evidence['result'].get('success') is True
+            and isinstance(evidence.get('result'), dict) and (evidence['result'].get('success') is True or failed_read)
             and (evidence.get('tool') != 'recall_user_memory'
                  or evidence['result'].get('data', {}).get('available') is not True
                  or bool(evidence.get('provenance', {}).get('memory')))
@@ -197,8 +201,13 @@ class ReplyCoordinator:
                         observation["output"] = text
                 except Exception as exc:
                     question = None
+                    # Keep the validator's own message. Eight different refusals
+                    # — ungrounded claim, uncovered matter, incomplete draft —
+                    # all collapse into "ungrounded" without it, and they call
+                    # for different fixes.
                     record("reply.composition.fallback", status="fallback",
-                           reason="ungrounded_composed_reply" if isinstance(exc, ValueError) else type(exc).__name__)
+                           reason=(f"ungrounded_composed_reply:{exc}" if isinstance(exc, ValueError)
+                                   else type(exc).__name__))
                     # Failed generation must not publish the verbose internal
                     # evidence projection as a customer answer.
                     text = "\n\n".join([UNAVAILABLE_REPLY, *draft.context["required_notices"]])
@@ -308,6 +317,16 @@ class ReplyCoordinator:
                 AND j.status IN ('completed','interrupted','expired') AND j.payload<>'{}'
                 AND (r.disposition IS NULL OR r.disposition='deferred')
                 ORDER BY COALESCE(r.checked_at,0),j.created_at,j.job_id LIMIT 50""", (self.user, sid))
+            latest_jobs={}
+            for candidate in jobs:
+                data=json.loads(candidate['response'] or '{}')
+                payload=json.loads(candidate['payload'])
+                if (data.get('state')!='interrupted' and self.runs.guard.valid(data.get('provenance'),tx=tx)
+                        and self.runs.control_versions_valid(tx,payload.get('controls'))):
+                    tid=payload['task_id']
+                    rank=(candidate['created_at'],candidate['job_id'])
+                    if tid not in latest_jobs or rank>latest_jobs[tid][0]:
+                        latest_jobs[tid]=(rank,candidate['job_id'])
             for job in jobs:
                 if len(pieces) >= 8:
                     break
@@ -316,6 +335,9 @@ class ReplyCoordinator:
                 tid = payload["task_id"]
                 self.runs._scope(tx, tid)
                 record = self.runs.repo._record(self.runs.repo._row(tx, tid, lock=True))
+                if tid in latest_jobs and latest_jobs[tid][1]!=job['job_id']:
+                    self._mark(tx,sid,key,disposition='superseded')
+                    continue
                 if not result.get("provenance") and job["status"] in {"expired", "interrupted"}:
                     # An expired queued job never acquired an execution stamp.
                     # Report only a failure, and only if no later retry supersedes it.
@@ -344,7 +366,7 @@ class ReplyCoordinator:
                     continue
                 metadata = dict(key=key, task_versions={tid: record.version},
                                 decision_ids=stamp["decisions"], evidence_ids=[],
-                                execution_state=result.get("state"))
+                                execution_state=result.get("state"),execution_reason=result.get('reason'))
                 if result.get('state') == 'needs_input' and record.status == 'in_progress':
                     if question:
                         self._mark(tx, sid, key, disposition='deferred')

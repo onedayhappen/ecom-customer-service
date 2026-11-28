@@ -27,6 +27,7 @@ from tests.test_message_association import batch_for, service, proposal, new, up
 from tests.test_association_correction import mistaken, request as correction_request
 from app.tasks.correction import CorrectionService
 from app.tasks.provenance import context_event_valid
+from tests._spawn import publish_reply
 
 
 def select_all(context):
@@ -234,15 +235,11 @@ def test_atomic_rollback_includes_reply_coverage_and_notification(store, monkeyp
     assert len(replies(store)) == 1
 
 
-def _publish_process(dsn):
-    return ReplyCoordinator(SupportStore(dsn), "alice").publish("s")
-
-
 def test_multiple_process_publishers_deliver_once(store):
     a, sa = task(store, "s")
     ready(store, a, sa)
     with ProcessPoolExecutor(2, mp_context=get_context("spawn")) as pool:
-        results = list(pool.map(_publish_process, [store.dsn, store.dsn]))
+        results = list(pool.map(publish_reply, [store.dsn, store.dsn]))
     assert sum(r is not None for r in results) == 1 and len(replies(store)) == 1
 
 

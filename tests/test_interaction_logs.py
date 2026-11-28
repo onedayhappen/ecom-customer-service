@@ -12,6 +12,7 @@ from app.config.settings import settings
 from app.observability import interactions as traces
 from app.support.store import SCHEMA_VERSION, SupportStore
 from app.tasks.replies import ReplyCoordinator
+from tests._spawn import record_observations
 from tests.test_task_storage import empty_store
 
 
@@ -202,18 +203,12 @@ def test_disabled_collection_creates_no_trace(store, monkeypatch):
     assert not traces.trace_path("s").exists()
 
 
-def _process_observations(dsn, directory, index):
-    settings.observability_enabled = settings.interaction_trace_enabled = True
-    settings.observability_log_dir = directory
-    worker_store = SupportStore(dsn)
-    for n in range(4):
-        traces.record("process.step", store=worker_store, session_id="s", output={"process": index, "step": n})
-
-
 def test_process_exporters_do_not_lose_or_duplicate_events(store):
     send(store, "并发采集")
     with ProcessPoolExecutor(2, mp_context=get_context("spawn")) as pool:
-        futures = [pool.submit(_process_observations, store.dsn, settings.observability_log_dir, i) for i in range(2)]
+        futures = [
+            pool.submit(record_observations, (store.dsn, settings.observability_log_dir, i)) for i in range(2)
+        ]
         for future in futures:
             future.result(timeout=30)
     traces.export_session(store, "s")

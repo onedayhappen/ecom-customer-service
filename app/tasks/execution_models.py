@@ -15,8 +15,10 @@ QUESTION_FIELDS = tuple(sorted({*get_args(DetailField), "details"}))
 class ExecutionBudget(StrictModel):
     model_calls: int = Field(default=5, ge=1, le=12)
     tool_calls: int = Field(default=8, ge=1, le=30)
-    seconds: float = Field(default=60.0, ge=0.05, le=180)
-    call_seconds: float = Field(default=15.0, ge=0.01, le=60)
+    seconds: float = Field(default=180.0, ge=0.05, le=180)
+    # By default a useful call may use the remaining task budget. Deployments
+    # can opt into a shorter deadline; there is no hidden 15-second cutoff.
+    call_seconds: float | None = Field(default=None, ge=0.01, le=180)
     input_tokens: int = Field(default=24000, ge=1000, le=30000)
     output_tokens: int = Field(default=1200, ge=64, le=2000)
 

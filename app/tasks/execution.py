@@ -89,6 +89,7 @@ class _TaskContext:
         self.working = WorkingContext()
         self.dialogue = []
         self.allowed_tools = frozenset()
+        self.refreshing=False
 
     def checkpoint(self):
         """Wait without DB locks; association continues in its separate pool."""
@@ -126,7 +127,9 @@ class _TaskContext:
             model_calls=self.model_calls, tool_calls=self.tool_calls, progress_calls=self.progress_calls))
 
     def call_timeout(self):
-        return min(self.request.budget.call_seconds, max(0, self.deadline - time.monotonic()))
+        remaining=max(0,self.deadline-time.monotonic())
+        cap=self.request.budget.call_seconds
+        return min(cap,remaining) if cap is not None else remaining
 
     def check(self):
         if time.monotonic() >= self.deadline:
@@ -240,6 +243,16 @@ class _TaskContext:
         self.tool_calls += 1
         self.persist_usage()
         spec = BY_NAME[name]
+        # TaskRuns.evidence has already checked TTL, object, user, correction,
+        # media and control fences. Reuse only exact read arguments, never a
+        # preparation, write, policy lookup or memory dependency.
+        from app.tasks.read_reuse import reusable_read
+        cached=None if self.refreshing else reusable_read(name,arguments,self.historical,self.dialogue,self.request.source.model_dump())
+        if cached is not None and spec.effect=='read' and not spec.task_only:
+            record('execution.read_reused',tool=name,evidence_id=cached['event_id'],
+                   observed_at=cached['observed_at'])
+            return dumps(dict(success=True,reused=True,evidence_id=cached['event_id'],
+                observed_at=cached['observed_at'],note='本次未重新查询；完整结果见初始recent_tool_evidence中对应event_id。观察时间不变。'))
         # Read calls may run with a deadline; writes/preparations must never be detached.
         # Persist inside the bounded worker so a timed-out read is still recorded
         # when it eventually returns. Never treat that late result as current.
@@ -264,11 +277,53 @@ class _TaskContext:
                         call_index, name, mask_sensitive(arguments), result)
                 return result, evidence
             return result, None
-        result, evidence = bounded_calls.run(invoke, self.call_timeout()) if not spec.task_only else invoke()
+        try:
+            result, evidence = bounded_calls.run(invoke, self.call_timeout()) if not spec.task_only else invoke()
+        except TimeoutError:
+            raise ExecutionStopped('tool_timeout') from None
+        except CallCapacityExceeded:
+            raise ExecutionStopped('call_capacity') from None
         if evidence is not None and not evidence.get("late"):
+            # A new observation (including failure) supersedes this exact read;
+            # two contradictory current states must not enter one reply.
+            same=lambda e:e.get('tool')==name and e.get('arguments')==evidence.get('arguments')
+            self.receipts=[e for e in self.receipts if not same(e)]
+            self.historical=[e for e in self.historical if not same(e)]
             self.receipts.append(evidence)
         self.checkpoint()
         return dumps(result)
+
+    def refresh_aged_reads(self):
+        """At most two expired/near-expiry reads, within the original budget.
+
+        Slow inference must not consume every receipt's 60s publication TTL.
+        This is execution continuing with the same trusted read arguments,
+        not an extra model review, TTL extension or a business operation.
+        """
+        from app.tools.catalog import BY_NAME
+        with self.runs.store.transaction(read_only=True) as tx:
+            observed_now=clock(tx)
+        latest={}
+        for e in self.historical+self.receipts:
+            if e.get('late') or e.get('result',{}).get('success') is not True:continue
+            key=(e.get('tool'),json.dumps(e.get('arguments'),sort_keys=True,ensure_ascii=False))
+            latest[key]=e
+        priority={'quote_delivery':0,'estimate_purchase':1,'search_policies':2,'search_knowledge':2,
+                  'get_payments':3,'get_refunds':3,'get_logistics':3,'get_after_sale_status':3,
+                  'get_order':4,'get_product_details':5,'search_products':6,'find_orders':6}
+        candidates=[e for e in latest.values() if e.get('tool') in priority
+                    and observed_now-e.get('observed_epoch',0)>=30]
+        candidates.sort(key=lambda e:(priority[e['tool']],e.get('observed_epoch',0)))
+        self.refreshing=True
+        try:
+            for e in candidates[:2]:
+                if self.tool_calls>=self.request.budget.tool_calls:break
+                spec=BY_NAME.get(e['tool'])
+                if spec is None or spec.effect!='read' or spec.task_only or e['tool'] not in self.allowed_tools:continue
+                record('execution.refresh_aged_read',tool=e['tool'],evidence_id=e['event_id'])
+                self.tool(e['tool'],e['arguments'])
+        finally:
+            self.refreshing=False
 
 
 class TaskExecutor:
@@ -312,6 +367,11 @@ class TaskExecutor:
                     result = self._react(context, executor, plan, TOOL_DEFINITIONS, request)
                 except ExecutionStopped as exc:
                     stop_reason = str(exc)
+                    if time.monotonic()<context.deadline:
+                        try:
+                            context.refresh_aged_reads()
+                        except ExecutionStopped:
+                            pass
                     has_evidence = any(e["result"].get("success") for e in context.receipts + context.historical)
                     result = ExecutionResult(plan.intent, Execution.REACT, reply=(
                         "已取得当前事项的查询结果，结果已保存，可继续核实处理。" if has_evidence
@@ -348,8 +408,15 @@ class TaskExecutor:
         except Exception as exc:
             # No provider/tool exception text is stored or shown to customers.
             record("execution.exception", status="error", error={"type": type(exc).__name__, "message": str(exc)})
+            # A provider/protocol failure does not erase already saved reads.
+            # Publication still checks their original provenance and freshness;
+            # late reads are absent from these admitted evidence lists.
+            code='ready_without_evidence' if isinstance(exc,ValueError) and str(exc)=='ready_without_evidence' else 'execution_unavailable'
             return self.runs.finish(request, context.payload, {"state": "deferred", "reply": "暂时无法继续处理，请稍后重试。",
-                "reason": "execution_unavailable", "needs_human": False}, interrupted=True)
+                "reason": code,"error_type":type(exc).__name__, "needs_human": False,
+                "task_version":context.record.version,
+                "model_calls":context.model_calls,"tool_calls":context.tool_calls,
+                "evidence_ids":list(dict.fromkeys(e['event_id'] for e in context.receipts+context.historical))}, interrupted=True)
         finally:
             reset_current_user_id(identity)
 
@@ -373,6 +440,8 @@ class TaskExecutor:
                     tool_definitions=[d for d in definitions if d["function"]["name"] in context.allowed_tools],
                     historical_evidence=[e["result"] for e in context.historical])
                 context.checkpoint()
+                if not result.handoff or result.handoff['status']!='needs_input':
+                    context.refresh_aged_reads()
                 return result
             except ReplanExecution:
                 record("execution.replan", task_id=context.record.task_id,

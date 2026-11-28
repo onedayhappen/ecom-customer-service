@@ -246,7 +246,7 @@ class TaskRuns:
                               private=True, key="task-tool:" + eid)
             return evidence
 
-    def evidence(self, record, *, seconds=60):
+    def evidence(self, record, *, seconds=60, latest_only=True):
         with self.store.transaction(read_only=True) as tx:
             from app.media.context import dependency_stamp
             media = dependency_stamp(tx, self.user, [record.task_id])
@@ -255,7 +255,11 @@ class TaskRuns:
                 WHERE c.user_id=? AND e.kind='task_tool_result' AND {task_field}=? ORDER BY e.created_at DESC LIMIT 30""",
                 (self.user, record.task_id))
             cutoff = clock(tx) - seconds
-            return [e for r in reversed(rows) if (e := json.loads(r["payload"]))["object"] == object_key(record)
+            current=[]
+            seen=set()
+            for r in rows:  # newest first, including failed observations
+                e=json.loads(r['payload'])
+                if not (e['object'] == object_key(record)
                     and not e.get("late")
                     # A new execution must explicitly recall preferences again;
                     # neither their text nor a memory-dependent query is a
@@ -263,15 +267,21 @@ class TaskRuns:
                     and e.get('tool') not in {'search_knowledge','search_policies','recall_user_memory',
                                               'read_task_context','save_task_progress'}
                     and not e.get('provenance', {}).get('memory')
-                    and e["observed_epoch"] >= cutoff and e["result"].get("success")
+                    and e["observed_epoch"] >= cutoff
                     and self.control_versions_valid(tx, e.get("controls"))
                     and e.get('provenance', {}).get('media', []) == media
-                    and not any(invalid(tx, self.user, "decision", did) for did in e["provenance"]["decisions"])]
+                    and not any(invalid(tx, self.user, "decision", did) for did in e["provenance"]["decisions"])):
+                    continue
+                key=(e['tool'],json.dumps(e['arguments'],sort_keys=True,ensure_ascii=False))
+                if latest_only and key in seen:continue
+                seen.add(key)
+                if e['result'].get('success'):current.append(e)
+            return list(reversed(current))
 
     def order_lookup_history(self, record):
         """Keep identity clues beyond live-fact TTL, never current business status."""
         lookups = {}
-        for evidence in self.evidence(record, seconds=1800):
+        for evidence in self.evidence(record, seconds=1800, latest_only=False):
             tool = evidence['tool']
             if tool not in {'find_orders', 'get_order', 'get_order_items'}:
                 continue
