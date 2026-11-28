@@ -10,7 +10,7 @@ from app.tasks.association import AssociationRejected, AssociationService
 from app.tasks.replies import ReplyCoordinator
 from app.tasks.repository import TaskRepository, VersionConflict
 from app.support.store import SupportStore
-from tests.test_coordinated_replies import ready
+from tests.test_coordinated_replies import ready,select_all
 from tests.test_message_association import batch_for, proposal, quote, store, update
 from tests.test_task_candidates import task
 from tests.test_task_storage import empty_store
@@ -162,7 +162,9 @@ def test_other_session_invalid_or_unscoped_menu_does_not_block_ready_result(stor
     if not empty_options:
         record = change(store, record, source)
     jid = ready(store, record, source)
-    reply = ReplyCoordinator(store, "alice").publish("s")
+    # This tests cross-session publication fencing, with an explicit composer;
+    # disabled composition deliberately does not expose fact templates.
+    reply = ReplyCoordinator(store, "alice",composer=select_all).publish("s")
     assert reply["result_ids"] == ["job:" + jid]
     assert "ORD-A" in reply["content"]
     assert question_row(store, question["clarification_id"])["status"] == "open"
@@ -187,10 +189,10 @@ def test_active_foreign_clarification_does_not_swallow_result_or_failure(store, 
     sent = coordinator.publish("s")
     assert sent["result_ids"] == ["job:" + jid]
     assert "clarification_id" not in sent
-    if state == "deferred":
-        assert "暂时没有可核实" in sent["content"]
-    else:
-        assert "ORD-A" in sent["content"]
+    # Both disabled and failing composition intentionally use the same short
+    # fallback. The boundary under test is delivery of this job, not templates.
+    from app.tasks.natural_reply import UNAVAILABLE_REPLY
+    assert sent['content']==UNAVAILABLE_REPLY
     assert coordinator.publish("s") is None
     assert question_row(store, question["clarification_id"])["status"] == "open"
     assert input_status(store, original) == "clarification"

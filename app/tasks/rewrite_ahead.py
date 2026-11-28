@@ -12,6 +12,7 @@ from app.harness.bounded_call import bounded_calls
 from app.observability.interactions import bind, span
 from app.runtime.outbox import clock
 from app.tasks.candidates import CandidateContext, CandidateService
+from app.config.settings import settings
 
 
 @dataclass
@@ -53,6 +54,8 @@ class RewriteAhead:
                     WHERE session_id=? AND association_status='pending'""", (sid,))}
             if prepared.future.done() and not set(prepared.sequences) <= waiting:
                 self.pending.pop(sid)
+        if settings.association_mode != 'separate':
+            return
         if len(self.pending) >= self.capacity:
             return
         with self.store.transaction(read_only=True) as tx:
@@ -65,6 +68,8 @@ class RewriteAhead:
             if job_ids is not None and job["job_id"] not in job_ids:
                 continue
             sid, payload = job["session_id"], json.loads(job["payload"])
+            if payload.get('association_mode', 'separate') != 'separate':
+                continue
             if sid in self.pending or not payload.get("query_rewrite") or not payload.get("sequences"):
                 continue
             with self.store.transaction(read_only=True) as tx:
@@ -80,10 +85,18 @@ class RewriteAhead:
                 break
 
     def limits(self):
-        return {sid: p.sequences[-1] for sid, p in self.pending.items()}
+        return ({sid: p.sequences[-1] for sid, p in self.pending.items()}
+                if settings.association_mode == 'separate' else {})
 
     def take(self, batch):
         prepared = self.pending.get(batch.session_id)
+        if prepared:
+            with self.store.transaction(read_only=True) as tx:
+                job = tx.one('SELECT payload FROM runtime_jobs WHERE job_id=? AND user_id=? AND session_id=?',
+                             (batch.job_id, batch.user_id, batch.session_id))
+            if not job or json.loads(job['payload']).get('association_mode', 'separate') != 'separate':
+                self.pending.pop(batch.session_id, None)
+                return None
         if prepared and prepared.sequences == tuple(m["sequence"] for m in batch.messages):
             return self.pending.pop(batch.session_id)
         return None

@@ -147,10 +147,26 @@ class AssociationService:
 
     def _validate(self, tx, batch, snapshot, proposal):
         context = snapshot.context
+        if (context.association_mode == 'combined'
+                and {'required_candidates_exceed_limit', 'pending_questions_limited'} & set(context.gaps)
+                and any(d.action in {'create', 'update'} for d in proposal.decisions)):
+            raise AssociationRejected('required_context_incomplete')
         if context.session_id != batch.session_id:
             raise AssociationRejected("context_session")
         current = {m["sequence"]: m["content"] for m in context.current_messages}
         from app.media.context import message_images
+        if context.association_mode == 'combined':
+            # Understanding can depend on history even when the proposal quotes
+            # only the latest short answer. Fence all supplied history sources.
+            history = list(context.recent_messages)
+            history.extend(s for c in context.candidates for s in c['sources'] if s.get('kind') == 'message')
+            history.extend(s for c in context.clarifications for s in c['sources'])
+            for source in history:
+                if not self.candidates._source_allowed(tx, source['session_id'], source['sequence']):
+                    raise AssociationRejected('context_source_changed')
+            for message in context.recent_messages:
+                if message.get('visual_context', []) != message_images(tx, self.user, message['session_id'], message['sequence']):
+                    raise AssociationRejected('image_context_changed')
         for message in context.current_messages:
             if message.get('visual_context', []) != message_images(tx, self.user, batch.session_id, message['sequence']):
                 raise AssociationRejected('image_context_changed')
@@ -499,26 +515,46 @@ class AssociationService:
                     attachment_id=images[0]['attachment_id'])
 
     @observed_association
-    def process(self, batch, engine):
+    def process(self, batch, engine, *, stop_event=None):
         if batch.user_id != self.user:
             raise SupportError("归属判断任务不存在", 404)
         replay = self.result(batch.job_id)
         if replay:
             return replay
+        from app.tasks.association_input import freeze, mode_for, owned_job
+        from app.harness.bounded_call import bounded_calls
+        mode = mode_for(self, batch)
+        def heartbeat():
+            if stop_event is not None and stop_event.is_set():
+                raise SupportError('事项归属 Worker 已停止')
+            self.intake.renew(batch, 60)
+            with self.store.transaction(read_only=True) as tx:
+                owned_job(self, tx, batch)
         self.intake.renew(batch, 60)
-        dialogue = self.candidates.dialogue(batch.session_id, [m["sequence"] for m in batch.messages])
-        rewritten = self._rewrite(batch, engine, dialogue)
+        dialogue = (freeze(self, batch) if mode == 'combined' else
+                    self.candidates.dialogue(batch.session_id, [m["sequence"] for m in batch.messages]))
+        rewritten = '' if mode == 'combined' else self._rewrite(batch, engine, dialogue)
+        record('association.mode', mode=mode, input_fingerprint=self.repo._fingerprint([
+            {k: m[k] for k in ('session_id', 'sequence', 'content')} for m in dialogue.current_messages]))
         rejections = []
         for attempt in range(self.max_attempts):
-            self.intake.renew(batch, 60)
+            heartbeat()
+            if mode == 'combined' and attempt:
+                dialogue = freeze(self, batch)
             # A rejected proposal or provider timeout does not require order
             # retrieval. Refresh task versions/control without adding IO.
             snapshot = self.snapshot(batch, dialogue=dialogue, rewritten_query=rewritten)
             snapshot.context.retry_feedback = rejections[-2:]
             record("association.candidates", attempt=attempt + 1, output=snapshot.context.data())
             try:
-                proposal = AssociationProposal.model_validate(engine.associate(snapshot.context))
+                proposed = (bounded_calls.run(lambda: engine.associate(snapshot.context), None,
+                            heartbeat=heartbeat, heartbeat_seconds=5)
+                            if mode == 'combined' else engine.associate(snapshot.context))
+                proposal = AssociationProposal.model_validate(proposed)
                 record("association.proposal", attempt=attempt + 1, output=proposal)
+            except SupportError:
+                # Lost ownership/control is not a provider error or user ambiguity.
+                raise
             except ContextBudgetExceeded:
                 record("association.validation", status="error", attempt=attempt + 1, error="context_budget")
                 rejections.append("context_budget")
@@ -548,8 +584,9 @@ class AssociationService:
                 rejections.append("version_or_control_changed")
         # No guessed business fields survive an invalid/ambiguous proposal.
         # Snapshot again so the fallback itself does not reuse stale control.
-        self.intake.renew(batch, 60)
-        snapshot = self.snapshot(batch, rewritten_query=rewritten)
+        heartbeat()
+        snapshot = self.snapshot(batch, dialogue=freeze(self, batch) if mode == 'combined' else None,
+                                 rewritten_query=rewritten)
         record("association.fallback", status="fallback", rejections=rejections)
         return self.commit(batch, snapshot, self._fallback(batch, snapshot), rejections=rejections)
 

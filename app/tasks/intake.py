@@ -254,17 +254,24 @@ class MessageIntake:
                 JOIN support_events e ON e.session_id=i.session_id AND e.sequence=i.sequence
                 WHERE i.session_id=? AND i.association_status='pending' ORDER BY i.sequence LIMIT ?""", (sid, self.batch_size))
             previous = json.loads(job["payload"] or "{}")
+            from app.config.settings import settings
+            # A recovered pre-upgrade batch must retain its original semantics.
+            mode = previous.get('association_mode') or (
+                'separate' if previous.get('sequences') or previous.get('query_rewrite')
+                else settings.association_mode)
+            if mode not in {'separate', 'combined'}:
+                raise SupportError('不支持的事项归属模式')
             from app.media.context import ready_prefix
             messages = ready_prefix(tx, sid, messages)
             if previous.get("sequences"):
                 messages = [m for m in messages if m["sequence"] in previous["sequences"]]
-            elif through_sequence is not None:
+            elif through_sequence is not None and mode == 'separate':
                 messages = [m for m in messages if m["sequence"] <= through_sequence]
             if not messages:
                 return None
             owner = str(uuid4())
             payload = dict(previous, session_id=sid, user_id=user, sequences=[r["sequence"] for r in messages],
-                           control_version=control["control_version"])
+                           control_version=control["control_version"], association_mode=mode)
             tx.execute("""UPDATE runtime_jobs SET status='running',payload=?,started_at=?,run_deadline=?,
                 attempts=attempts+1,error=NULL WHERE job_id=?""",
                 (json.dumps(payload), timestamp, timestamp + self.lease_seconds, job["job_id"]))

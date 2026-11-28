@@ -292,7 +292,15 @@ def test_real_tool_dispatch_counts_vision_and_publishes_attributed_reply(images,
     assert result['state'] == 'ready'
     assert result['model_calls'] == 3 and result['tool_calls'] == 1 and vision.calls == 2
     assert 'base64' not in json.dumps(client.requests)
-    reply = ReplyCoordinator(store, 'alice').publish('s')
+    from app.agents.reply_composition import compose
+    def create(**params):
+        context = json.loads(params['messages'][1]['content'])
+        claims = [c for m in context['matters'] for c in m.get('claims', [])]
+        assert any(c['evidence_id'].startswith('image:') for c in claims)
+        return response(json.dumps(dict(reply='图片观察：杯子边缘有裂纹，破损原因仍需核实。',
+            claim_ids=[c['claim_id'] for c in claims], question=None), ensure_ascii=False))
+    reply_model = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    reply = ReplyCoordinator(store, 'alice', composer=lambda context: compose(reply_model, 'test', context)).publish('s')
     assert '图片观察：' in reply['content'] and '仍需核实' in reply['content']
     assert any(eid.startswith('image:') for eid in reply['evidence_ids'])
 

@@ -95,7 +95,7 @@ def test_recovered_association_is_not_itself_business_evidence(store, case):
     output = ReplyCoordinator(store, "alice", composer=lambda _: pytest.fail(
         "no evidence: do not ask a model to invent business facts")).publish("s")
     assert output is not None
-    assert "暂时没有可核实的查询结果" in output["content"]
+    assert "暂时无法核实" in output["content"]
     assert "红米已经发货" not in output["content"]
     assert "已永久记入长期记忆" not in output["content"]
     assert "您说的是哪一件" not in output["content"]

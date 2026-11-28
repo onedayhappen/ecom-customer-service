@@ -144,12 +144,13 @@ def omit_ungrounded_details(proposal, context):
 
 def propose(client, model, context):
     from app.config.settings import settings
-    from app.prompts.association import ASSOCIATION_PROMPT
+    from app.prompts.association import ASSOCIATION_PROMPT, COMBINED_ASSOCIATION_PROMPT
+    combined = getattr(context, 'association_mode', 'separate') == 'combined'
     schema = json.dumps(AssociationProposal.model_json_schema(), ensure_ascii=False)
     template = {
-        "model": model, "temperature": 0, "max_tokens": 3500, "timeout": 25,
+        "model": model, "temperature": 0, "max_tokens": 3500, "timeout": None if combined else 25,
         "response_format": {"type": "json_object"},
-        "messages": [{"role": "system", "content": ASSOCIATION_PROMPT + "\nJSON 结构：\n" + schema}],
+        "messages": [{"role": "system", "content": (COMBINED_ASSOCIATION_PROMPT if combined else ASSOCIATION_PROMPT) + "\nJSON 结构：\n" + schema}],
         **settings.chat_completion_options,
     }
     params = context.request(template)

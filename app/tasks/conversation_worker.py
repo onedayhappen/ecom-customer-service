@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import time
+import threading
 from types import SimpleNamespace
 from app.config.settings import settings
 
@@ -20,6 +21,7 @@ log = logging.getLogger(__name__)
 class ConversationWorker:
     def __init__(self, store, engine, *, tools=None, concurrency=4, queue=None):
         self.store, self.engine = store, engine
+        self.stopping = threading.Event()
         self.executions = TaskWorker(store, engine, tools=tools, concurrency=concurrency, queue=queue)
         self.intake = MessageIntake(store)
         from app.media.jobs import ImageWorker
@@ -35,7 +37,7 @@ class ConversationWorker:
         self.reply_futures = {}
         self.trace_flush_at = 0
         self.rewrite_ahead = None
-        if settings.query_rewrite_prefetch and callable(getattr(engine, "rewrite", None)):
+        if settings.association_mode == 'separate' and settings.query_rewrite_prefetch and callable(getattr(engine, "rewrite", None)):
             from app.tasks.rewrite_ahead import RewriteAhead
             self.rewrite_ahead = RewriteAhead(store, engine, capacity=min(concurrency, 2),
                                               batch_size=self.intake.batch_size)
@@ -62,15 +64,18 @@ class ConversationWorker:
                 TaskOperations(self.store, row["user_id"]).reconcile, row["operation_id"])
 
     def _associate(self, batch, prepared=None):
-        engine = SimpleNamespace(associate=lambda context: bounded_calls.run(
-            lambda: self.engine.associate(context), 15))
+        # Combined inference is guarded/renewed by AssociationService; do not
+        # wrap it in the legacy 15-second deadline or another blocking slot.
+        engine = SimpleNamespace(associate=lambda context: (
+            self.engine.associate(context) if context.association_mode == 'combined' else
+            bounded_calls.run(lambda: self.engine.associate(context), 15)))
         if callable(getattr(self.engine, "rewrite", None)):
             def rewrite(context):
                 if prepared is not None and prepared.matches(context):
                     return prepared.future.result(timeout=15)
                 return self.engine.rewrite(context)
             engine.rewrite = rewrite
-        return AssociationService(self.store, batch.user_id).process(batch, engine)
+        return AssociationService(self.store, batch.user_id).process(batch, engine, stop_event=getattr(self, 'stopping', None))
 
     def reconcile(self):
         """Recover the commit-to-enqueue gap by scanning durable task versions."""
@@ -189,6 +194,7 @@ class ConversationWorker:
         return published
 
     def close(self):
+        self.stopping.set()
         self.images.close()
         self.reply_pool.shutdown(wait=True)
         self.receipt_pool.shutdown(wait=True)

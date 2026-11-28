@@ -20,6 +20,7 @@ _RETRY_GUIDANCE = {
     "ungrounded_field": "字段值必须在对应 evidence.quote 原文中出现；不能充分证明的字段省略，不能改写原话。",
     "invalid_model_output": "按附带 Schema 修正输出，不补充没有原话证据的字段。",
     "version_or_control_changed": "使用本次候选版本与控制状态，不复用旧版本。",
+    "context_source_changed": "上次理解使用的历史来源已失效，按本次仍有效的原话重新判断，不沿用旧目标或字段。",
     "model_unavailable": "上次调用失败不表示订单或事项不存在；按本次上下文重新关联。",
     "clarification_target": "回答澄清时，sequences 必须包含该澄清 sources 的全部序号及本轮序号，evidence 逐条引用；非空 options 的 update 目标必须在其中。",
     "ungrounded_quantity": "quantity 只能是用户明确说出的正整数件数；尺码、金额、日期不算件数。不确定时省略该字段。",
@@ -49,6 +50,8 @@ class CandidateContext:
     control_notices: list[dict] = field(default_factory=list)
     rewritten_query: str = ""
     retry_feedback: list[str] = field(default_factory=list)
+    association_mode: str = 'separate'
+    retrieval_sources: list[dict] = field(default_factory=list)
 
     def data(self):
         return {
@@ -59,6 +62,8 @@ class CandidateContext:
             "omitted_recent_messages": self.omitted_recent_messages,
             "clarifications": self.clarifications, "control_notices": self.control_notices,
             "rewritten_query": self.rewritten_query,
+            "association_mode": self.association_mode,
+            "retrieval_sources": self.retrieval_sources,
             **({"retry_feedback": self.retry_feedback,
                 "retry_guidance": _RETRY_GUIDANCE.get(self.retry_feedback[-1], "修正上次校验错误；证据要求保持不变。")}
                if self.retry_feedback else {}),
@@ -312,7 +317,46 @@ class CandidateService:
         return dict(question_id=value["question_id"], task_id=record.task_id, task_version=value.get("task_version"),
                     prompt=value["prompt"], field=value.get("field"), options=value.get("options", []),
                     published=delivered, published_at=published["created_at"] if published else None,
+                    published_session_id=published['session_id'] if published else None,
+                    published_sequence=published['sequence'] if published else None,
                     valid=bool(version_matches and delivered and record.status == "waiting_user"))
+
+    def _combined_recall(self, context, pool, query, at):
+        """Preserve published question/adjacent source targets without an LLM rewrite.
+
+        Context adds candidates, never decisions or user authority. Exact current
+        mentions and current questions are ranked separately from contextual hits.
+        """
+        related = set()
+        with self.store.transaction(read_only=True) as tx:
+            waiting = self._rows(tx, ["t.status='waiting_user'"], current_session=context.session_id)
+            if len(waiting) > self.scan_limit:
+                context.gaps.append('pending_questions_limited')
+            pool.update((r['task_id'], r) for r in waiting[:self.scan_limit])
+            for message in context.recent_messages[-4:]:
+                if not self._source_allowed(tx, message['session_id'], message['sequence']):
+                    continue
+                rows = self._rows(tx, ['EXISTS (SELECT 1 FROM support_task_messages m WHERE m.task_id=t.task_id AND m.session_id=? AND m.sequence=?)'],
+                                  [message['session_id'], message['sequence']])
+                if len(rows) > self.scan_limit:
+                    context.gaps.append('context_candidates_limited')
+                pool.update((r['task_id'], r) for r in rows[:self.scan_limit])
+                related.update(r['task_id'] for r in rows[:self.scan_limit])
+        # Short contextual answers may contain no product words. Keep source
+        # expansion distinct from query: it must not invent an explicit ID match.
+        sources = [m for m in context.recent_messages if m.get('role') == 'user'][-2:]
+        if sources and not (self._order_ids(query) or self._product_ids(query)):
+            context.retrieval_sources = [dict(session_id=m['session_id'], sequence=m['sequence']) for m in sources]
+            extra = '\n'.join(m['content'] for m in sources)
+            try:
+                history, limited = self._history(extra, self._order_ids(extra), at=at)
+                pool.update((r['task_id'], r) for r in history)
+                related.update(r['task_id'] for r in history)
+                if limited:
+                    context.gaps.append('context_candidates_limited')
+            except Exception:
+                context.gaps.append('context_history_unavailable')
+        return related, {r['task_id'] for r in waiting[:self.scan_limit]}
 
     def dialogue(self, session_id, sequences):
         """Freeze raw dialogue before rewriting; no candidate decision is made."""
@@ -379,20 +423,29 @@ class CandidateService:
                 # Optional historical retrieval failure is explicit. Never
                 # substitute another user's cache or invent an old task.
                 context.gaps.append("history_unavailable")
+        related, question_candidates = (self._combined_recall(context, pool, query, at)
+                                        if context.association_mode == 'combined' else (set(), set()))
         records = [self.repo._record(row) for row in pool.values()]
         scores = lexical_scores(query, [r.goal + json.dumps(r.details, ensure_ascii=False) for r in records])
         peak = max(scores.values(), default=1)
-        current_ids = {r["task_id"] for r in current_rows}
+        current_ids = {r["task_id"] for r in current_rows} | question_candidates
         time_window = _yesterday(at) if "昨天" in query else None
         ranked = []
         with self.store.transaction(read_only=True) as tx:
+            current_event = tx.one('SELECT created_at FROM support_events WHERE session_id=? AND sequence=?',
+                                   (session_id, min(sequences))) if context.association_mode == 'combined' else None
             for index, record in enumerate(records):
                 exact = str(record.details.get("order_id", "")).upper() in order_ids or self._product_matches(record, product_ids)
                 question = self._question(tx, record)
+                if question and current_event and question.get('published_at'):
+                    question['valid'] = bool(question['valid'] and
+                        datetime.fromisoformat(question['published_at']) <= datetime.fromisoformat(current_event['created_at']) and
+                        (question['published_session_id'] != session_id or question['published_sequence'] < min(sequences)))
                 current_task = record.task_id in current_ids
                 time_match = time_window is not None and time_window[0] <= record.updated_at < time_window[1]
                 required = exact or bool(current_task and question and question["valid"])
                 score = (10 if exact else 0) + (5 if required and not exact else 0) + (4 if time_match else 0) + (2 if current_task else 0) + 4 * scores.get(index, 0) / peak
+                score += .5 if record.task_id in related else 0
                 ranked.append((score, record, question, required, time_match))
             ranked.sort(key=lambda item: (not item[3], -item[0], item[1].task_id))
             for score, record, question, required, time_match in ranked[:self.max_candidates]:
@@ -406,6 +459,7 @@ class CandidateService:
                         (record.task_id in current_ids, "current_session"),
                         (time_match, "task_updated_yesterday"),
                         (bool(question and question["valid"]), "pending_question"),
+                        (record.task_id in related, 'context_source'),
                         (record.task_id not in current_ids, "history")) if active],
                     "sources": self._sources(tx, record.task_id),
                 })

@@ -216,10 +216,10 @@ def call_model(client, params):
 
 def observed_association(function):
     @wraps(function)
-    def wrapped(self, batch, engine):
+    def wrapped(self, batch, engine, **kwargs):
         with bind(self.store, batch.session_id, job_id=batch.job_id):
             with span("association", messages=batch.messages) as result:
-                output = function(self, batch, engine)
+                output = function(self, batch, engine, **kwargs)
                 result["output"] = output
                 return output
     return wrapped
