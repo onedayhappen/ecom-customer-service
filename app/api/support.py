@@ -109,6 +109,12 @@ def handoff(session_id: UUID, request: Request):
     return get_store().handoff(sid, user)
 
 
+@router.get("/sessions")
+def sessions(request: Request, limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0)):
+    """当前登录用户的历史会话摘要；标题暂取第一条用户消息的第一句话。"""
+    return get_store().list_sessions(identity(request), limit, offset)
+
+
 @router.get("/sessions/{session_id}/support-state")
 def state(session_id: UUID, request: Request):
     return ensure_session(str(session_id), identity(request))

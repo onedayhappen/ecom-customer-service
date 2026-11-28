@@ -39,6 +39,19 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def session_title(content, limit=60):
+    """会话标题暂取用户第一句话；纯图片等无文字消息给出占位标题。"""
+    lines = str(content or '').strip().splitlines()
+    text = ' '.join(lines[0].split()) if lines else ''
+    for index, char in enumerate(text):
+        if char in '。！？!?；;':
+            text = text[: index + 1]
+            break
+    if not text:
+        return '未命名咨询'
+    return text[:limit] + ('…' if len(text) > limit else '')
+
+
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS support_staff (
         user_id TEXT PRIMARY KEY, role TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1)""",
@@ -463,6 +476,43 @@ class SupportStore:
             self._control(tx, sid, user)
             rows = tx.all("SELECT payload FROM support_events WHERE session_id=? AND kind='message' AND visibility='public' ORDER BY sequence", (sid,))
             return [{"role": p["role"], "content": p["content"]} for p in (json.loads(r["payload"]) for r in rows)]
+
+    def list_sessions(self, user, limit=50, offset=0):
+        """Summarize the authenticated user's conversations for the sidebar.
+
+        Only conversations with at least one public user message are listed: opening
+        the chat creates a control row, but an empty session has no history to show.
+        Internal notes never contribute to the title, count or activity timestamp.
+        """
+        if not 1 <= limit <= 100 or offset < 0:
+            raise SupportError('历史分页参数不合法', 422)
+        # Public user messages are the only events whose actor is the session owner.
+        # Avoiding JSON operators keeps the query identical on SQLite and PostgreSQL.
+        with self.transaction(read_only=True) as tx:
+            rows = tx.all("""SELECT c.session_id,c.created_at,c.mode,
+                (SELECT e.payload FROM support_events e WHERE e.session_id=c.session_id
+                    AND e.kind='message' AND e.visibility='public' AND e.actor=c.user_id
+                    ORDER BY e.sequence ASC LIMIT 1) AS first_message,
+                (SELECT e.created_at FROM support_events e WHERE e.session_id=c.session_id
+                    AND e.kind='message' AND e.visibility='public'
+                    ORDER BY e.sequence DESC LIMIT 1) AS last_activity,
+                (SELECT COUNT(*) FROM support_events e WHERE e.session_id=c.session_id
+                    AND e.kind='message' AND e.visibility='public') AS message_count
+                FROM support_conversations c WHERE c.user_id=? AND EXISTS (
+                    SELECT 1 FROM support_events e WHERE e.session_id=c.session_id
+                    AND e.kind='message' AND e.visibility='public' AND e.actor=c.user_id)
+                ORDER BY c.created_at DESC""", (user,))
+        sessions = []
+        for row in rows:
+            first = json.loads(row['first_message']) if row['first_message'] else {}
+            activity = row['last_activity'] or row['created_at']
+            content = first.get('content') if first.get('role') == 'user' else ''
+            sessions.append({'session_id': row['session_id'], 'title': session_title(content),
+                             'created_at': row['created_at'], 'last_activity': activity,
+                             'message_count': row['message_count'], 'mode': row['mode']})
+        sessions.sort(key=lambda item: item['last_activity'], reverse=True)
+        end = offset + limit
+        return {'sessions': sessions[offset:end], 'next_offset': end if len(sessions) > end else None}
 
     def _authorize_ticket(self, tx, c, actor, *, queue_ok=False):
         role = self._role(tx, actor)

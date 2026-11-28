@@ -6,6 +6,9 @@ import { useCustomerProfile } from './commerce/useCustomerProfile'
 import CommerceList from './commerce/CommerceList'
 import FilterTabs from './commerce/FilterTabs'
 import { orderTabs, couponTabs } from './commerce/constants'
+import SessionHistory from './chat/SessionHistory'
+import HistoryConversation from './chat/HistoryConversation'
+import { useSessionHistory } from './chat/useSessionHistory'
 
 const sections = [
   { id: 'profile', label: '个人信息', icon: UserRound },
@@ -18,8 +21,31 @@ export default function CustomerWorkspace({ identity, onLogout, onStaff }) {
   const [section, setSection] = useState('chat')
   const [orderStatus, setOrderStatus] = useState('all')
   const [couponType, setCouponType] = useState('all')
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [historySession, setHistorySession] = useState(null)
+  const [historyVisit, setHistoryVisit] = useState(0)
+  const history = useSessionHistory()
+
+  function selectSection(id) {
+    setSection(id)
+    // A session started since the last visit may already have its first message.
+    history.refresh()
+  }
+  function toggleHistory() {
+    setHistoryOpen((previous) => {
+      if (!previous) history.refresh()
+      return !previous
+    })
+  }
+  function openHistory(session) {
+    setHistorySession(session)
+    // Re-opening the same conversation reloads its transcript.
+    setHistoryVisit((previous) => previous + 1)
+    setSection('history')
+  }
+  const chatLayout = section === 'chat' || section === 'history'
   return (
-    <div className={`app-shell customer-workspace${section === 'chat' ? ' chat-active' : ''}`}>
+    <div className={`app-shell customer-workspace${chatLayout ? ' chat-active' : ''}`}>
       <aside className="sidebar customer-sidebar">
         <div className="sidebar-brand">
           <span className="brand-mark small">
@@ -33,7 +59,7 @@ export default function CustomerWorkspace({ identity, onLogout, onStaff }) {
               key={id}
               className={`nav-item ${section === id ? 'active' : ''}`}
               aria-current={section === id ? 'page' : undefined}
-              onClick={() => setSection(id)}
+              onClick={() => selectSection(id)}
             >
               <span>
                 <Icon size={18} />
@@ -43,6 +69,18 @@ export default function CustomerWorkspace({ identity, onLogout, onStaff }) {
             </button>
           ))}
         </nav>
+        <SessionHistory
+          expanded={historyOpen}
+          onToggle={toggleHistory}
+          sessions={history.sessions}
+          loading={history.loading}
+          error={history.error}
+          hasMore={history.nextOffset !== null}
+          activeId={section === 'history' ? historySession?.session_id : null}
+          onSelect={openHistory}
+          onRefresh={history.refresh}
+          onLoadMore={history.loadMore}
+        />
         <div className="sidebar-bottom">
           {identity.role !== 'customer' && (
             <button className="side-action" onClick={onStaff}>
@@ -69,6 +107,15 @@ export default function CustomerWorkspace({ identity, onLogout, onStaff }) {
         <div className="customer-chat" hidden={section !== 'chat'}>
           <TaskConversation identity={identity} />
         </div>
+        {section === 'history' && historySession && (
+          <div className="customer-chat">
+            <HistoryConversation
+              key={`${historySession.session_id}:${historyVisit}`}
+              session={historySession}
+              onBack={() => selectSection('chat')}
+            />
+          </div>
+        )}
         {section === 'orders' && (
           <main className="commerce-page" aria-label="我的订单">
             <FilterTabs
