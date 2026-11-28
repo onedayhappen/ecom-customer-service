@@ -24,8 +24,11 @@ class ToolCapability:
 
 
 from app.tools.catalog import TOOLS
+# Capability descriptions are a static catalogue for boundary queries, never sent
+# to the model. They read the built-in text so an RSI package cannot alter what a
+# capability claims to do.
 CAPABILITIES = {t.name: ToolCapability(t.name, CapabilityCategory.BUSINESS,
-    t.effect != "read", True, t.description) for t in TOOLS}
+    t.effect != "read", True, t._description) for t in TOOLS}
 IMPLEMENTED_CAPABILITIES = frozenset(CAPABILITIES)
 # Direct transaction commits are internal; prepared operations are callable but never commit.
 MUTATING_CAPABILITIES = frozenset(t.name for t in TOOLS if t.effect != "read")

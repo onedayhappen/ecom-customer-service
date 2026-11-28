@@ -41,6 +41,9 @@ logs/
 # 本地生成的预览、中间素材与恢复备份；正式文档图片位于 assets/
 output/
 
+# RSI 运行产物（含完整轨迹与 SDK 请求，禁止提交）；划分定义与保护区清单需要提交
+rsi/runs/
+
 # Docker Desktop persistent data (kept on the project drive, never committed)
 .docker-data/
 
