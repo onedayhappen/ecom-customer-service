@@ -193,7 +193,7 @@ class TestConvergenceDetector:
         report = detector.record_tool_call("query_order", {"order_id": "X"})
         report = detector.record_tool_call("query_order", {"order_id": "X"})
         prompt = detector.convergence_prompt(report)
-        assert "停止调用工具" in prompt
+        assert "停止所有工具调用" in prompt
         assert CONVERGENCE_PROMPT in prompt
 
     def test_reset_clears_state(self):
