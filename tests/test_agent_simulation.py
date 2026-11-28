@@ -85,7 +85,10 @@ def run(case, user=None, client=None, persist=None):
         model="agent-fixture", user_model="user-fixture", run_id="test-run", scenario_id=case.id, persist=persist)
 
 
-def test_dynamic_real_worker_and_hidden_information(tmp_path):
+@pytest.mark.parametrize('association_mode', ['separate', 'combined'])
+def test_dynamic_real_worker_and_hidden_information(tmp_path, monkeypatch, association_mode):
+    from app.config.settings import settings
+    monkeypatch.setattr(settings, 'association_mode', association_mode)
     case, user = dynamic_case(), UserClient()
     cap = run(case, user)[0]
     assert cap.termination == "settled", cap.model_dump()
@@ -93,6 +96,9 @@ def test_dynamic_real_worker_and_hidden_information(tmp_path):
     assert grade(case, cap)["passed"]
     assert len(cap.observations["user_actions"]) == 2
     assert cap.observations["sessions"][0]["turns"] == 1
+    assert cap.metadata['association_mode'] == association_mode
+    rewrites = [r for r in cap.observations['models'] if r['scene'] == 'query_rewrite']
+    assert len(rewrites) == (1 if association_mode == 'separate' else 0)
     for material in user.materials:
         assert not ({"expected", "rubrics", "objects", "reads", "writes", "observations", "phases"} & material.keys())
         assert all(m["role"] in {"user", "assistant"} for m in material["public"]["messages"])
@@ -263,6 +269,59 @@ def test_simulator_budget_is_shared_with_adherence_review():
     assert not grade(case, cap)["passed"]
 
 
+def test_later_session_rejection_preserves_started_trajectory():
+    class RejectLater(UserClient):
+        def create(self, **kwargs):
+            material = json.loads(kwargs["messages"][-1]["content"])
+            if "proposed_action" in material:
+                reviews = sum("proposed_action" in m for m in self.materials)
+                if reviews >= 2:
+                    self.materials.append(deepcopy(material))
+                    return response(json.dumps(dict(status="invalid", reason="fixture")))
+            return super().create(**kwargs)
+    case = dynamic_case()
+    first = case.inputs.simulation.phases[0]
+    case.inputs.simulation.phases.append(first.model_copy(update={"id":"later", "session":"later"}))
+    cap = run(case, RejectLater())[0]
+    assert cap.started
+    assert cap.termination == "error"
+    assert cap.observations["sessions"][-1]["termination"] == "not_started"
+    assert cap.simulator_validity == "invalid"
+    assert not grade(case, cap)["passed"]
+
+
+def test_concurrent_capture_callbacks_do_not_interrupt_execution(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from app.evaluation.agent.runtime import save_capture
+    from app.evaluation.agent.contracts import Captures
+    target=tmp_path/'captures.json'
+    payload=Captures(schema_version=4,captures=[])
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures=[pool.submit(save_capture,target,payload) for _ in range(120)]
+        for future in futures:
+            future.result()
+    assert Captures.model_validate_json(target.read_text(encoding='utf-8'))==payload
+    assert not list(tmp_path.glob('*.tmp'))
+
+
+def test_capture_save_does_not_swallow_permanent_permission_failure(tmp_path,monkeypatch):
+    from app.evaluation.agent.runtime import save_capture
+    from app.evaluation.agent.contracts import Captures
+    from pathlib import Path
+    attempts=[]
+    def denied(*args):
+        attempts.append(True)
+        raise PermissionError('fixture')
+    target=tmp_path/'captures.json'
+    target.write_text('previous evidence',encoding='utf-8')
+    monkeypatch.setattr(Path,'replace',denied)
+    monkeypatch.setattr(time,'sleep',lambda _:None)
+    with pytest.raises(PermissionError):
+        save_capture(target,Captures(schema_version=4,captures=[]))
+    assert len(attempts)==8
+    assert target.read_text(encoding='utf-8')=='previous evidence'
+
+
 def test_legacy_input_hash_remains_replayable():
     case, cap = scenario(), synthetic()
     legacy = case.inputs.model_dump(exclude={"simulation"})
@@ -270,6 +329,19 @@ def test_legacy_input_hash_remains_replayable():
         legacy["budget"].pop(key)
     cap.input_digest = digest(legacy)
     assert grade(case, cap)["passed"]
+
+
+def test_old_dynamic_default_repair_flag_remains_replayable():
+    case=dynamic_case()
+    cap=run(case)[0]
+    legacy=case.inputs.model_dump()
+    for phase in legacy['simulation']['phases']:
+        phase.pop('repair_disclosures')
+    cap.input_digest=digest(legacy)
+    assert grade(case,cap)['passed']
+    case.inputs.simulation.phases[0].repair_disclosures=True
+    with pytest.raises(ValueError,match='does not match'):
+        grade(case,cap)
 
 
 def test_dynamic_cli_requires_user_model_before_output(tmp_path):
