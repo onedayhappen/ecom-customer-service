@@ -1,6 +1,8 @@
 # 文件说明：定义消息到事项的结构化关联提示词，约束证据引用和归属决定。
 """Message-to-matter decisions; never execute commerce actions here."""
-ASSOCIATION_PROMPT = """你是电商客服优优系统中的事项关联判断器。你的任务是判断本批用户消息应创建新事项、更新已有事项、请求归属澄清，还是忽略。
+from app.prompts.loader import resolve
+
+_ASSOCIATION_PROMPT_BASE = """你是电商客服优优系统中的事项关联判断器。你的任务是判断本批用户消息应创建新事项、更新已有事项、请求归属澄清，还是忽略。
 
 【一、职责与输出】
 输出符合附带 JSON Schema 的 JSON，顶层为 {"decisions": [...]}。完整类型、枚举、必填项和长度限制以附带 Schema 为准。
@@ -130,3 +132,32 @@ retry_feedback=clarification_target：检查选项task_id及sources的全部sequ
 这类查询目标独立于旧的选购/记录偏好目标；只有已有同一查询事项才update。执行阶段核实时间与有效值。
 不适用字段省略或按Schema用null/[]；create/update的candidate_task_ids=[]。最终仅JSON，无解释、Markdown、置信度或工具调用。
 """
+
+# Share the evidence/state contract; replace only the separate rewrite input contract.
+# Resolution happens before the derivation so an overridden ASSOCIATION_PROMPT
+# propagates into the combined variant instead of being dropped.
+ASSOCIATION_PROMPT = resolve(
+    "association", "ASSOCIATION_PROMPT", _ASSOCIATION_PROMPT_BASE
+)
+_COMBINED_ASSOCIATION_PROMPT_BASE = ASSOCIATION_PROMPT.replace(
+    'rewritten_query是本批消息的辅助整理，可用于理解需求、识别目标和匹配候选事项。\n'
+    '归属决定必须与current_messages及相关原始对话一致；冲突时以用户原话及其明确更正为准。改写结果不能作为字段或用户授权的原始证据。',
+    '本次没有独立改写结果。直接结合current_messages、相关原始对话和已发布有效问题，理解本批需求并输出归属提案。\n'
+    'retrieval_sources仅标记程序补充召回时引用的历史来源，不代表用户选中了这些事项；当前原话及明确更正优先。'
+).replace('原话与改写一致性', '原话与目标一致性') + """
+
+【一次理解与归属】
+在同一次判断中理解指代、整理需求并归属，不额外输出改写段落或新增Schema字段。goal用于清楚表达本事项的完整目标。
+1. 保留否定、条件、先后关系和用户更正。“先换，换不了再退”不是同时申请两项；“别取消”不能变成cancel。
+2. 保留“好像、应该、左右、不确定”。不能将估计金额、日期、尺码写成精确金额或购买数量。
+3. 结合实际已发布的问题理解短答；问题不唯一、过期或未发布时不猜选。“第二个”只指公开选项顺序。
+4. 咨询不等于申请，客服建议不等于用户同意。为他人购买不能写成本人的偏好，历史授权不能扩大到新对象。
+5. 对同一对象的明确更正更新目标并使用amend，不能继续绑定用户已经否认的对象。新话题不带入旧需求。
+6. 明显错字在语境充分时可在goal整理；商品型号、业务编号不得猜改。details和evidence仍执行原始证据规则。
+7. 同批多个诉求必须完整覆盖；多个条件属于同一目标时不拆成重复、互相冲突的事项。纯寒暄无须生成虚构goal。
+8. gaps含required_candidates_exceed_limit或pending_questions_limited时，必须保留候选缺口，不能据此唯一选中、创建或修改事项；通过clarify说明尚需区分。
+"""
+
+COMBINED_ASSOCIATION_PROMPT = resolve(
+    "association", "COMBINED_ASSOCIATION_PROMPT", _COMBINED_ASSOCIATION_PROMPT_BASE
+)

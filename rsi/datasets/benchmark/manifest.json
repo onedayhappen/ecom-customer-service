@@ -1,0 +1,16 @@
+{
+  "schema": "ecom.rsi.datasets/v2",
+  "business_date": "2026-11-23",
+  "static_digest": "ad58c2a6a289a42d8138a5e20d6c4b1cb542df911d6c63ed720fcd95cc26071b",
+  "dynamic_digest": "55ce60513aaddd69f3a0bd6c8b2f76288706021dfabfa25025ea6c569996ef2e",
+  "static_counts": {
+    "capability": 12,
+    "memory": 12,
+    "planning": 12,
+    "expression": 12
+  },
+  "dynamic_dev": 4,
+  "holdout": 12,
+  "source": "business_spec",
+  "historical_baseline_comparable": false
+}

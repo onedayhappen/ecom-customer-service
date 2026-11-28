@@ -1,15 +1,26 @@
 # 文件说明：集中登记工具名称、参数模型及副作用，供本地和 MCP 共同使用。
 """Explicit tool metadata, shared by local execution and MCP."""
 from dataclasses import dataclass
+from app.prompts.loader import resolve
 from app.tools import contracts as c
 
 @dataclass(frozen=True)
 class Tool:
     name: str
-    description: str
+    _description: str
     arguments: type[c.Input]
     domain: str
     effect: str = 'read'
+
+    @property
+    def description(self) -> str:
+        """Return the effective description, honouring an RSI package override.
+
+        Resolved on every access and never cached, so one process observes one
+        package. ``TOOL_DEFINITIONS`` in ``app.tools.registry`` is built once at
+        import time; switching packages therefore requires a new process.
+        """
+        return resolve("tools", self.name, self._description)
 
     @property
     def task_only(self):

@@ -15,11 +15,22 @@ from .grading import evaluate
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def provenance():
+def provenance(package_root=None):
+    """Fingerprint the source tree and, when given, the active RSI package.
+
+    ``package_digest`` covers only ``*.txt`` assets; ``package.json`` is metadata
+    and must not participate, otherwise a candidate would appear changed when
+    only its provenance bookkeeping differs.
+    """
     files = {str(p.relative_to(ROOT)).replace("\\", "/"): digest(p.read_text(encoding="utf-8-sig"))
              for p in sorted((ROOT / "app").rglob("*.py"))}
     files["requirements.txt"] = digest((ROOT / "requirements.txt").read_text(encoding="utf-8-sig"))
-    return dict(source_digest=digest(files), python=sys.version.split()[0])
+    package = {}
+    if package_root:
+        for path in sorted(Path(package_root).glob("*.txt")):
+            package[path.name] = digest(path.read_text(encoding="utf-8"))
+    return dict(source_digest=digest(files), package_digest=digest(package),
+                package_files=sorted(package), python=sys.version.split()[0])
 
 
 def isolated_env():
@@ -39,7 +50,10 @@ def run_isolated(scenario, repetition, model, path, *, popen=subprocess.Popen, s
     # Deliberately omit expected labels; subprocess input is the entire information boundary.
     payload = dict(inputs=scenario.inputs.model_dump(), model=model, run_id=run_id,
                    scenario_id=scenario.id, repetition=repetition)
-    version = provenance()
+    # The child inherits RSI_PACKAGE_ROOT through isolated_env; fingerprint the
+    # same package here so an in-flight asset edit invalidates the capture.
+    package_root = os.environ.get("RSI_PACKAGE_ROOT")
+    version = provenance(package_root)
     path = path.resolve()
     process = popen([sys.executable, "-m", "app.evaluation.agent.run", "--child", str(path)],
         cwd=ROOT, env=isolated_env(), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -68,11 +82,13 @@ def run_isolated(scenario, repetition, model, path, *, popen=subprocess.Popen, s
         capture.termination = "timeout" if capture.started and timed_out else "error" if capture.started else "not_started"
     if not path.exists() and not capture.error:
         capture.error = "child_did_not_capture"
-    after = provenance()
-    capture.metadata.update(version, source_changed_during_run=version != after)
-    if version != after:
+    after = provenance(package_root)
+    changed = {k for k in ("source_digest", "package_digest") if version.get(k) != after.get(k)}
+    capture.metadata.update(version, source_changed_during_run="source_digest" in changed,
+                            package_changed_during_run="package_digest" in changed)
+    if changed:
         capture.complete = {k: False for k in capture.complete}
-        capture.error = "source_changed_during_run"
+        capture.error = "package_changed_during_run" if "package_digest" in changed else "source_changed_during_run"
     path.write_text(capture.model_dump_json(indent=2), encoding="utf-8")
     return capture
 

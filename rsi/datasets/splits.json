@@ -1,0 +1,42 @@
+{
+  "schema": "ecom.rsi.splits/v1",
+  "source": "app/evaluation/agent/customer_scenarios.json",
+  "source_digest": "81ff1e39c870052e735d9f083f10cd2893477af96cfff040053a025093edd525",
+  "business_date": "2026-11-21",
+  "splits": {
+    "smoke": [
+      "C01",
+      "C07",
+      "M03"
+    ],
+    "dev": [
+      "C02",
+      "C03",
+      "C04",
+      "C06",
+      "C08",
+      "C10",
+      "D02",
+      "F01",
+      "M02",
+      "P02",
+      "Q02",
+      "S01"
+    ],
+    "test": [
+      "C05",
+      "C09",
+      "D01",
+      "F02",
+      "M01",
+      "P01",
+      "Q01",
+      "S02"
+    ]
+  },
+  "unassigned": [
+    "M04",
+    "M05"
+  ],
+  "online_samples": []
+}

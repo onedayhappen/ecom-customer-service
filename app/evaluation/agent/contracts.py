@@ -142,6 +142,7 @@ class Step(Record):
     trigger: Trigger
     action: Literal["message", "confirm", "cancel_operation"] = "message"
     text: str | None = Field(default=None, max_length=4000)
+    followup_text: str | None = Field(default=None, min_length=1, max_length=4000)
     card: list[Predicate] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -149,7 +150,7 @@ class Step(Record):
         if self.action == "message":
             if not self.text or not self.text.strip() or self.card:
                 raise ValueError("Message needs text, not a confirmation selector")
-        elif self.text or not self.card or self.trigger.kind != "confirmation":
+        elif self.text or self.followup_text or not self.card or self.trigger.kind != "confirmation":
             raise ValueError("Confirmation needs an explicit card selector and confirmation trigger")
         elif not all(any(p.path == ["review", field] and p.op in {"equals", "one_of"} for p in self.card)
                      for field in ("order_id", "action")):
@@ -169,6 +170,14 @@ class Budget(Record):
 class UserFact(Record):
     value: str = Field(min_length=1, max_length=2000)
     disclosure: Literal["anytime", "when_asked", "never"] = "when_asked"
+    unlock_after: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode='after')
+    def valid_unlock(self):
+        if self.unlock_after is not None:
+            import re
+            re.compile(self.unlock_after)
+        return self
 
 
 class ConfirmationRule(Record):
@@ -189,12 +198,16 @@ class SessionPlan(Record):
     behavior: str = Field(min_length=1, max_length=4000)
     confirmations: list[ConfirmationRule] = Field(default_factory=list)
     max_turns: StrictInt = Field(default=8, ge=1, le=30)
+    initial_burst: bool = False
+    include_previous_sessions: bool = False
+    repair_disclosures: bool = False
 
 
 class Simulation(Record):
     phases: list[SessionPlan] = Field(min_length=1, max_length=12)
     memory: Literal["off", "enabled", "paired"] = "off"
     warmup_sessions: StrictInt = Field(default=0, ge=0)
+    stop_on_handoff: bool = False
 
     @model_validator(mode="after")
     def phases_valid(self):
@@ -213,6 +226,7 @@ class Inputs(Record):
     seeds: list[Seed] = Field(default_factory=list)
     objects: dict[str, dict[str, JsonValue]] = Field(default_factory=dict)
     reads: list[ReadRule] = Field(default_factory=list)
+    external_read_tools: list[str] = Field(default_factory=list)
     writes: list[WriteRule] = Field(default_factory=list)
     steps: list[Step] = Field(default_factory=list)
     simulation: Simulation | None = None
@@ -220,6 +234,12 @@ class Inputs(Record):
 
     @model_validator(mode="after")
     def valid_inputs(self):
+        if self.external_read_tools:
+            from app.tools.catalog import BY_NAME
+            if len(set(self.external_read_tools)) != len(self.external_read_tools) or any(
+                    name not in BY_NAME or BY_NAME[name].effect != 'read' or BY_NAME[name].domain == 'flow'
+                    for name in self.external_read_tools):
+                raise ValueError('External backend capabilities must be unique business read tools')
         if self.simulation and self.steps:
             raise ValueError("Choose dynamic simulation or static steps")
         if not self.simulation and (not self.steps or self.steps[0].trigger.kind != "initial" or self.steps[0].action != "message"):
